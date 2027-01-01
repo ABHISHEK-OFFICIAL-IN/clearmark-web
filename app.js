@@ -3,6 +3,12 @@
 
   const isNative = () => typeof window.AndroidBridge !== 'undefined' && !!window.AndroidBridge.isNativeApp?.();
 
+  // Reverse alpha blending constants (matched to pixel-captured Gemini alpha maps)
+  const ALPHA_NOISE_FLOOR = 3 / 255;
+  const ALPHA_THRESHOLD = 0.002;
+  const MAX_ALPHA = 0.99;
+  const LOGO_VALUE = 255;
+
   // ---- Elements ----
   const $ = (id) => document.getElementById(id);
   const themeToggle = $('themeToggle');
@@ -50,6 +56,95 @@
   const autoTuneBtn = $('autoTuneBtn');
   const toastEl = $('toast');
 
+  // ---- Alpha Map Cache ----
+  const alphaMaps = {
+    48: null,
+    96: null,
+    ready: null,
+  };
+
+  function calculateAlphaMap(imgData) {
+    const { width, height, data } = imgData;
+    const map = new Float32Array(width * height);
+    for (let i = 0; i < map.length; i++) {
+      const idx = i * 4;
+      const maxChannel = Math.max(data[idx], data[idx + 1], data[idx + 2]);
+      map[i] = maxChannel / 255.0;
+    }
+    return map;
+  }
+
+  function loadAlphaImage(src, expectedSize) {
+    return new Promise((resolve) => {
+      if (!src) return resolve(null);
+      const img = new Image();
+      img.onload = () => {
+        const c = document.createElement('canvas');
+        c.width = expectedSize;
+        c.height = expectedSize;
+        const ctx = c.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(img, 0, 0, expectedSize, expectedSize);
+        resolve(calculateAlphaMap(ctx.getImageData(0, 0, expectedSize, expectedSize)));
+      };
+      img.onerror = () => resolve(null);
+      img.src = src;
+    });
+  }
+
+  function ensureAlphaMaps() {
+    if (!alphaMaps.ready) {
+      alphaMaps.ready = Promise.all([
+        loadAlphaImage(window.CLEARMARK_BG_48, 48),
+        loadAlphaImage(window.CLEARMARK_BG_96, 96),
+      ]).then(([m48, m96]) => {
+        alphaMaps[48] = m48;
+        alphaMaps[96] = m96;
+      });
+    }
+    return alphaMaps.ready;
+  }
+
+  // Bilinear scaling of an alpha map to any target square size
+  function interpolateAlphaMap(src, srcSize, dstSize) {
+    if (!src) return null;
+    if (srcSize === dstSize) return src;
+    const dst = new Float32Array(dstSize * dstSize);
+    const scale = (srcSize - 1) / Math.max(1, dstSize - 1);
+
+    for (let y = 0; y < dstSize; y++) {
+      const sy = y * scale;
+      const y0 = Math.floor(sy);
+      const y1 = Math.min(srcSize - 1, y0 + 1);
+      const fy = sy - y0;
+
+      for (let x = 0; x < dstSize; x++) {
+        const sx = x * scale;
+        const x0 = Math.floor(sx);
+        const x1 = Math.min(srcSize - 1, x0 + 1);
+        const fx = sx - x0;
+
+        const v00 = src[y0 * srcSize + x0];
+        const v10 = src[y0 * srcSize + x1];
+        const v01 = src[y1 * srcSize + x0];
+        const v11 = src[y1 * srcSize + x1];
+
+        const top = v00 + (v10 - v00) * fx;
+        const bot = v01 + (v11 - v01) * fx;
+        dst[y * dstSize + x] = top + (bot - top) * fy;
+      }
+    }
+    return dst;
+  }
+
+  function getAlphaMapForSize(size) {
+    if (size === 48 && alphaMaps[48]) return alphaMaps[48];
+    if (size === 96 && alphaMaps[96]) return alphaMaps[96];
+    if (size <= 64 && alphaMaps[48]) return interpolateAlphaMap(alphaMaps[48], 48, size);
+    if (alphaMaps[96]) return interpolateAlphaMap(alphaMaps[96], 96, size);
+    if (alphaMaps[48]) return interpolateAlphaMap(alphaMaps[48], 48, size);
+    return null;
+  }
+
   // ---- State ----
   const state = {
     sourceImage: null,
@@ -62,9 +157,9 @@
     logoSize: 48,
     marginRight: 32,
     marginBottom: 32,
-    alphaPeak: 0.38,
-    autoStrength: true,
-    smooth: true,
+    alphaGain: 1.0,
+    autoDetectedLabel: 'Auto',
+    smooth: false,
     dragging: false,
     renderTimer: null,
   };
@@ -146,7 +241,8 @@
 
   function loadImageFromSrc(src, name) {
     const img = new Image();
-    img.onload = () => {
+    img.onload = async () => {
+      await ensureAlphaMaps();
       state.sourceImage = img;
       state.fileName = sanitizeBaseName(name || 'image');
       state.width = img.naturalWidth;
@@ -176,117 +272,122 @@
     return name.replace(/\.[^/.]+$/, '').replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 48) || 'image';
   }
 
-  // ---- Gemini Sparkle Alpha Map Generator ----
-  // Generates a normalized [0..1] alpha mask for Gemini's 4-pointed star logo.
-  // Uses a smooth astroid / superellipse SDF: (|x|^p + |y|^p)^(1/p) <= r
-  function buildSparkleMask(size) {
-    const mask = new Float32Array(size * size);
-    const half = (size - 1) / 2;
-    const invHalf = half > 0 ? 1 / half : 1;
-    // Exponent ~0.58 closely matches Gemini's concave 4-point sparkle curve
-    const p = 0.58;
-    const softEdge = Math.max(0.03, 1.35 / size);
+  // ---- Spatial Correlation (NCC) for Automatic Gemini Watermark Detection ----
+  function computeNCC(imageData, alphaMap, x0, y0, size) {
+    if (x0 < 0 || y0 < 0 || x0 + size > imageData.width || y0 + size > imageData.height) {
+      return -1;
+    }
+    const data = imageData.data;
+    const n = size * size;
+    let sumI = 0, sumA = 0;
 
-    for (let y = 0; y < size; y++) {
-      const ny = Math.abs((y - half) * invHalf);
-      for (let x = 0; x < size; x++) {
-        const nx = Math.abs((x - half) * invHalf);
-        const d = Math.pow(Math.pow(nx, p) + Math.pow(ny, p), 1 / p);
-        // Smoothstep from edge inward
-        let v = (1.0 - d) / softEdge;
-        if (v <= 0) {
-          v = 0;
-        } else if (v >= 1) {
-          v = 1;
-        } else {
-          v = v * v * (3 - 2 * v);
-        }
-        mask[y * size + x] = v;
+    for (let row = 0; row < size; row++) {
+      const yOff = (y0 + row) * imageData.width + x0;
+      const aOff = row * size;
+      for (let col = 0; col < size; col++) {
+        const p = (yOff + col) * 4;
+        const lum = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+        sumI += lum;
+        sumA += alphaMap[aOff + col];
       }
     }
-    return mask;
+
+    const meanI = sumI / n;
+    const meanA = sumA / n;
+    let cov = 0, varI = 0, varA = 0;
+
+    for (let row = 0; row < size; row++) {
+      const yOff = (y0 + row) * imageData.width + x0;
+      const aOff = row * size;
+      for (let col = 0; col < size; col++) {
+        const p = (yOff + col) * 4;
+        const lum = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+        const di = lum - meanI;
+        const da = alphaMap[aOff + col] - meanA;
+        cov += di * da;
+        varI += di * di;
+        varA += da * da;
+      }
+    }
+
+    const denom = Math.sqrt(varI * varA);
+    return denom > 1e-6 ? cov / denom : 0;
   }
 
-  // ---- Auto-detect Geometry & Alpha Strength ----
   function autoDetectParams() {
     const w = state.width;
     const h = state.height;
+    const bCtx = beforeCanvas.getContext('2d', { willReadFrequently: true });
+    const fullImg = bCtx.getImageData(0, 0, w, h);
 
-    // Gemini's standard visible watermark placement spec:
-    // >1024x1024 -> 96x96 with 64px margin
-    // <=1024     -> 48x48 with 32px margin
-    if (w > 1024 && h > 1024) {
-      state.logoSize = 96;
-      state.marginRight = 64;
-      state.marginBottom = 64;
-    } else if (Math.min(w, h) < 320) {
-      state.logoSize = Math.max(20, Math.round(Math.min(w, h) * 0.1));
-      state.marginRight = Math.max(6, Math.round(state.logoSize * 0.55));
-      state.marginBottom = Math.max(6, Math.round(state.logoSize * 0.55));
-    } else {
-      state.logoSize = 48;
-      state.marginRight = 32;
-      state.marginBottom = 32;
+    // 1. Standard Gemini configs (both >1024 OR either >1024 checked cleanly via NCC)
+    const primaryDefault = (w > 1024 && h > 1024)
+      ? { logoSize: 96, marginRight: 64, marginBottom: 64 }
+      : { logoSize: 48, marginRight: 32, marginBottom: 32 };
+
+    const candidates = [
+      { logoSize: 96, marginRight: 64, marginBottom: 64 },
+      { logoSize: 48, marginRight: 32, marginBottom: 32 },
+      // Alternate common Gemini/Imagen margins
+      { logoSize: 96, marginRight: 32, marginBottom: 32 },
+      { logoSize: 48, marginRight: 24, marginBottom: 24 },
+      { logoSize: 64, marginRight: 42, marginBottom: 42 },
+      { logoSize: 72, marginRight: 48, marginBottom: 48 },
+    ];
+
+    let best = primaryDefault;
+    let bestScore = -1;
+
+    for (const c of candidates) {
+      if (c.logoSize > w - c.marginRight || c.logoSize > h - c.marginBottom) continue;
+      const map = getAlphaMapForSize(c.logoSize);
+      if (!map) continue;
+      const x0 = w - c.marginRight - c.logoSize;
+      const y0 = h - c.marginBottom - c.logoSize;
+      const score = computeNCC(fullImg, map, x0, y0, c.logoSize);
+      if (score > bestScore) {
+        bestScore = score;
+        best = c;
+      }
     }
 
-    // Clamp margins/size inside image bounds
-    state.logoSize = Math.min(state.logoSize, Math.max(20, Math.floor(Math.min(w, h) * 0.45)));
-    state.marginRight = Math.min(state.marginRight, Math.max(0, w - state.logoSize));
-    state.marginBottom = Math.min(state.marginBottom, Math.max(0, h - state.logoSize));
+    // 2. If image was resized/compressed and correlation is modest, refine locally around best
+    if (bestScore >= 0.14 && bestScore < 0.72) {
+      const baseMap = getAlphaMapForSize(best.logoSize);
+      if (baseMap) {
+        let localBest = { ...best };
+        let localScore = bestScore;
+        for (let dr = -8; dr <= 8; dr += 2) {
+          for (let db = -8; db <= 8; db += 2) {
+            const mr = best.marginRight + dr;
+            const mb = best.marginBottom + db;
+            if (mr < 0 || mb < 0) continue;
+            const x0 = w - mr - best.logoSize;
+            const y0 = h - mb - best.logoSize;
+            const s = computeNCC(fullImg, baseMap, x0, y0, best.logoSize);
+            if (s > localScore) {
+              localScore = s;
+              localBest = { logoSize: best.logoSize, marginRight: mr, marginBottom: mb };
+            }
+          }
+        }
+        best = localBest;
+        bestScore = localScore;
+      }
+    }
 
-    // Estimate optimal alphaPeak via gradient/variance minimization
-    state.alphaPeak = estimateAlphaStrength(state.logoSize, state.marginRight, state.marginBottom);
-    state.autoStrength = true;
+    // Fallback to Gemini's standard rule if image corner is extremely flat/noisy
+    if (bestScore < 0.12) {
+      best = primaryDefault;
+    }
+
+    state.logoSize = Math.min(best.logoSize, Math.max(20, Math.floor(Math.min(w, h) * 0.45)));
+    state.marginRight = Math.min(best.marginRight, Math.max(0, w - state.logoSize));
+    state.marginBottom = Math.min(best.marginBottom, Math.max(0, h - state.logoSize));
+    state.alphaGain = 1.0;
+    state.autoDetectedLabel = bestScore >= 0.25 ? 'Exact' : 'Auto';
 
     syncControls();
-  }
-
-  function estimateAlphaStrength(size, marginR, marginB) {
-    const x0 = Math.max(0, state.width - marginR - size);
-    const y0 = Math.max(0, state.height - marginB - size);
-    if (x0 + size > state.width || y0 + size > state.height) return 0.38;
-
-    const bCtx = beforeCanvas.getContext('2d', { willReadFrequently: true });
-    const imgData = bCtx.getImageData(x0, y0, size, size).data;
-    const mask = buildSparkleMask(size);
-
-    // Compute luminance inside star vs immediate outside ring
-    let lumInSum = 0, wInSum = 0;
-    let lumOutSum = 0, wOutSum = 0;
-
-    for (let y = 0; y < size; y++) {
-      for (let x = 0; x < size; x++) {
-        const i = y * size + x;
-        const m = mask[i];
-        const p = i * 4;
-        const lum = 0.299 * imgData[p] + 0.587 * imgData[p + 1] + 0.114 * imgData[p + 2];
-        if (m > 0.75) {
-          lumInSum += lum * m;
-          wInSum += m;
-        } else if (m < 0.05) {
-          lumOutSum += lum;
-          wOutSum += 1;
-        }
-      }
-    }
-
-    if (wInSum < 5 || wOutSum < 5) return 0.38;
-
-    const meanIn = lumInSum / wInSum;
-    const meanOut = lumOutSum / wOutSum;
-    const denom = 255 - meanOut;
-
-    // Direct statistical estimate of alpha when logo is white (255)
-    if (denom > 18 && meanIn > meanOut + 2) {
-      const est = (meanIn - meanOut) / denom;
-      if (est >= 0.08 && est <= 0.75) {
-        // Round neatly to 2 decimals
-        return Math.round(est * 100) / 100;
-      }
-    }
-
-    // Fallback: common Gemini alpha strength
-    return 0.38;
   }
 
   function syncControls() {
@@ -298,14 +399,12 @@
     rangeSize.value = String(state.logoSize);
     rangeRight.value = String(state.marginRight);
     rangeBottom.value = String(state.marginBottom);
-    rangeStrength.value = String(state.alphaPeak);
+    rangeStrength.value = String(state.alphaGain.toFixed(2));
 
     valSize.textContent = `${state.logoSize}px`;
     valRight.textContent = `${state.marginRight}px`;
     valBottom.textContent = `${state.marginBottom}px`;
-    valStrength.textContent = state.autoStrength
-      ? `Auto (${Math.round(state.alphaPeak * 100)}%)`
-      : `${Math.round(state.alphaPeak * 100)}%`;
+    valStrength.textContent = `${state.alphaGain.toFixed(2)}×`;
   }
 
   // ---- Watermark Removal Engine ----
@@ -320,59 +419,58 @@
     const x0 = Math.max(0, Math.min(w - size, w - state.marginRight - size));
     const y0 = Math.max(0, Math.min(h - size, h - state.marginBottom - size));
 
-    const bCtx = beforeCanvas.getContext('2d', { willReadFrequently: true });
     const aCtx = afterCanvas.getContext('2d', { willReadFrequently: true });
-
-    // Start from fresh copy of original
     aCtx.drawImage(beforeCanvas, 0, 0);
 
     const region = aCtx.getImageData(x0, y0, size, size);
     const data = region.data;
-    const mask = buildSparkleMask(size);
+    const alphaMap = getAlphaMapForSize(size);
 
-    if (state.method === 'reverse') {
-      applyReverseAlphaBlend(data, mask, size, state.alphaPeak, state.smooth);
-    } else {
-      applySmartPatch(data, mask, size);
+    if (alphaMap) {
+      if (state.method === 'reverse') {
+        applyReverseAlphaBlend(data, alphaMap, size, state.alphaGain, state.smooth);
+      } else {
+        applySmartPatch(data, alphaMap, size);
+      }
+      aCtx.putImageData(region, x0, y0);
     }
 
-    aCtx.putImageData(region, x0, y0);
     renderCornerZoom(x0, y0, size);
 
     const elapsed = Math.max(1, Math.round(performance.now() - t0));
     metaDims.textContent = `${w} × ${h}`;
-    metaLogo.textContent = `${size}px (${state.method === 'reverse' ? 'Reverse' : 'Patch'})`;
+    metaLogo.textContent = `${size}px · ${state.method === 'reverse' ? 'Exact Reverse' : 'Smart Patch'}`;
     metaTime.textContent = `${elapsed} ms`;
 
     processingPill.classList.add('hidden');
   }
 
-  function applyReverseAlphaBlend(data, mask, size, alphaPeak, doSmooth) {
-    const logoVal = 255;
-    const copy = doSmooth ? new Uint8ClampedArray(data) : null;
-
+  function applyReverseAlphaBlend(data, alphaMap, size, alphaGain, doSmooth) {
     for (let i = 0; i < size * size; i++) {
-      const m = mask[i];
-      if (m <= 0.002) continue;
+      const rawAlpha = alphaMap[i];
+      const alphaMagnitude = Math.abs(rawAlpha);
+      const signalAlpha = Math.max(0, alphaMagnitude - ALPHA_NOISE_FLOOR) * alphaGain;
 
-      const alpha = Math.min(0.92, Math.max(0, m * alphaPeak));
-      const inv = 1 - alpha;
+      if (signalAlpha < ALPHA_THRESHOLD) continue;
+
+      const alpha = Math.min(alphaMagnitude * alphaGain, MAX_ALPHA);
+      const oneMinusAlpha = 1.0 - alpha;
       const p = i * 4;
 
       for (let c = 0; c < 3; c++) {
-        const restored = (data[p + c] - alpha * logoVal) / inv;
-        data[p + c] = Math.max(0, Math.min(255, Math.round(restored)));
+        const original = (data[p + c] - alpha * LOGO_VALUE) / oneMinusAlpha;
+        data[p + c] = Math.max(0, Math.min(255, Math.round(original)));
       }
     }
 
-    // Subtle edge smoothing on the anti-aliased boundary to reduce JPEG ringing
-    if (doSmooth && copy) {
+    // Optional light boundary-only smoothing for heavily JPEG-compressed images
+    if (doSmooth) {
       const out = new Uint8ClampedArray(data);
       for (let y = 1; y < size - 1; y++) {
         for (let x = 1; x < size - 1; x++) {
           const i = y * size + x;
-          const m = mask[i];
-          if (m > 0.06 && m < 0.88) {
+          const a = alphaMap[i];
+          if (a > 0.04 && a < 0.25) {
             const p = i * 4;
             for (let c = 0; c < 3; c++) {
               const avg =
@@ -389,8 +487,8 @@
     }
   }
 
-  // Iterative neighbor diffusion inside the sparkle mask
-  function applySmartPatch(data, mask, size) {
+  // Iterative neighbor diffusion inside the exact sparkle alpha mask
+  function applySmartPatch(data, alphaMap, size) {
     const fill = new Uint8Array(size * size);
     const work = new Float32Array(size * size * 3);
 
@@ -399,7 +497,7 @@
       work[i * 3] = data[p];
       work[i * 3 + 1] = data[p + 1];
       work[i * 3 + 2] = data[p + 2];
-      if (mask[i] > 0.08) {
+      if (alphaMap[i] > 0.03) {
         fill[i] = 1;
       }
     }
@@ -407,8 +505,7 @@
     const dirs = [-1, 1, -size, size, -size - 1, -size + 1, size - 1, size + 1];
     const nextWork = new Float32Array(work);
 
-    // 45 quick diffusion passes for smooth local fill
-    for (let iter = 0; iter < 45; iter++) {
+    for (let iter = 0; iter < 50; iter++) {
       for (let y = 1; y < size - 1; y++) {
         for (let x = 1; x < size - 1; x++) {
           const i = y * size + x;
@@ -433,12 +530,10 @@
       work.set(nextWork);
     }
 
-    // Soft-blend result back using mask
     for (let i = 0; i < size * size; i++) {
-      const m = mask[i];
-      if (m <= 0.02) continue;
+      if (!fill[i]) continue;
       const p = i * 4;
-      const blend = Math.min(1, m * 1.15);
+      const blend = Math.min(1, alphaMap[i] * 5.0);
       data[p] = Math.round(data[p] * (1 - blend) + work[i * 3] * blend);
       data[p + 1] = Math.round(data[p + 1] * (1 - blend) + work[i * 3 + 1] * blend);
       data[p + 2] = Math.round(data[p + 2] * (1 - blend) + work[i * 3 + 2] * blend);
@@ -446,7 +541,7 @@
   }
 
   function renderCornerZoom(x0, y0, size) {
-    const pad = Math.round(size * 0.45);
+    const pad = Math.round(size * 0.4);
     const zx = Math.max(0, x0 - pad);
     const zy = Math.max(0, y0 - pad);
     const zw = Math.min(state.width - zx, size + pad * 2);
@@ -468,7 +563,7 @@
 
   function scheduleProcess() {
     clearTimeout(state.renderTimer);
-    state.renderTimer = setTimeout(processImage, 45);
+    state.renderTimer = setTimeout(processImage, 40);
   }
 
   // ---- View Modes & Split Slider ----
@@ -576,7 +671,7 @@
           return;
         }
       } catch (e) {
-        if (e.name !== 'AbortError') showToast('Share failed — saved option works best.');
+        if (e.name !== 'AbortError') showToast('Share failed — tap Save Image instead.');
         return;
       }
     }
@@ -585,7 +680,6 @@
 
   // ---- Wire Events ----
   function initEvents() {
-    // Pick / drop / paste
     pickBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       openPicker();
@@ -632,12 +726,10 @@
       }
     });
 
-    // View mode tabs
     document.querySelectorAll('.seg-btn').forEach((btn) => {
       btn.addEventListener('click', () => setViewMode(btn.dataset.view));
     });
 
-    // Slider dragging (pointer events cover mouse + touch smoothly)
     stage.addEventListener('pointerdown', (e) => {
       if (state.viewMode !== 'split' && state.viewMode !== 'zoom') return;
       state.dragging = true;
@@ -657,11 +749,9 @@
       if (e.key === 'ArrowRight') setSplitPosition(state.splitPos + 0.04);
     });
 
-    // Save & Share
     saveBtn.addEventListener('click', saveImage);
     shareBtn.addEventListener('click', shareImage);
 
-    // Removal method pills
     document.querySelectorAll('.pill-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         document.querySelectorAll('.pill-btn').forEach((b) => b.classList.remove('active'));
@@ -672,11 +762,9 @@
       });
     });
 
-    // Sliders
     rangeStrength.addEventListener('input', () => {
-      state.alphaPeak = parseFloat(rangeStrength.value);
-      state.autoStrength = false;
-      valStrength.textContent = `${Math.round(state.alphaPeak * 100)}%`;
+      state.alphaGain = parseFloat(rangeStrength.value);
+      valStrength.textContent = `${state.alphaGain.toFixed(2)}×`;
       scheduleProcess();
     });
 
@@ -707,10 +795,9 @@
       if (!state.sourceImage) return;
       autoDetectParams();
       processImage();
-      showToast('Auto-detected watermark position & strength');
+      showToast('Re-detected watermark position using exact template');
     });
 
-    // Native UI wording tweaks
     if (isNative()) {
       pickBtnLabel.textContent = 'Open Gallery';
       dropHint.textContent = 'Uses Android Photo Picker · 100% private';
@@ -719,5 +806,6 @@
   }
 
   initTheme();
+  ensureAlphaMaps();
   initEvents();
 })();

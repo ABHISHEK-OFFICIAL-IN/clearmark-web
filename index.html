@@ -192,10 +192,10 @@
 
             <div class="control-group">
               <div class="control-label">
-                <span>Strength (Alpha)</span>
-                <span class="control-val"><span id="valStrength">Auto</span></span>
+                <span>Alpha Gain</span>
+                <span class="control-val"><span id="valStrength">1.00×</span></span>
               </div>
-              <input type="range" id="rangeStrength" min="0.08" max="0.85" step="0.01" value="0.38" />
+              <input type="range" id="rangeStrength" min="0.40" max="1.60" step="0.02" value="1.00" />
             </div>
 
             <div class="control-grid">
@@ -237,7 +237,7 @@
             <div class="adjust-footer">
               <button class="btn btn-ghost btn-sm" id="autoTuneBtn" type="button">Auto-detect again</button>
               <label class="checkbox-label">
-                <input type="checkbox" id="smoothEdges" checked />
+                <input type="checkbox" id="smoothEdges" />
                 <span>Smooth JPEG edges</span>
               </label>
             </div>
@@ -258,6 +258,7 @@
   <!-- Toast notification -->
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
 
+  <script src="alpha_maps.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
