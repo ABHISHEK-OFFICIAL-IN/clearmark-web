@@ -312,7 +312,33 @@
     }
 
     const denom = Math.sqrt(varI * varA);
-    return denom > 1e-6 ? cov / denom : 0;
+    const spatial = denom > 1e-6 ? cov / denom : 0;
+
+    // Gradient correlation matches the sharp 4-point star edges even near bright rings/text
+    let gCov = 0, gVarI = 0, gVarA = 0;
+    for (let row = 1; row < size - 1; row++) {
+      const yOff = (y0 + row) * imageData.width + x0;
+      const aOff = row * size;
+      for (let col = 1; col < size - 1; col++) {
+        const pL = (yOff + col - 1) * 4;
+        const pR = (yOff + col + 1) * 4;
+        const pU = (yOff - imageData.width + col) * 4;
+        const pD = (yOff + imageData.width + col) * 4;
+
+        const gIx = (0.299 * (data[pR] - data[pL]) + 0.587 * (data[pR + 1] - data[pL + 1]) + 0.114 * (data[pR + 2] - data[pL + 2]));
+        const gIy = (0.299 * (data[pD] - data[pU]) + 0.587 * (data[pD + 1] - data[pU + 1]) + 0.114 * (data[pD + 2] - data[pU + 2]));
+        const gAx = alphaMap[aOff + col + 1] - alphaMap[aOff + col - 1];
+        const gAy = alphaMap[aOff + size + col] - alphaMap[aOff - size + col];
+
+        gCov += gIx * gAx + gIy * gAy;
+        gVarI += gIx * gIx + gIy * gIy;
+        gVarA += gAx * gAx + gAy * gAy;
+      }
+    }
+    const gDenom = Math.sqrt(gVarI * gVarA);
+    const grad = gDenom > 1e-6 ? gCov / gDenom : 0;
+
+    return spatial * 0.45 + grad * 0.55;
   }
 
   function autoDetectParams() {
@@ -502,7 +528,7 @@
 
         // 2. Check if a ghost star still remains (e.g., high-opacity white star / heavy JPEG)
         const postRes = Math.abs(computeStarResidual(data, alphaMap, size));
-        if (postRes > 10 || bestGain >= 1.6) {
+        if (postRes > 6 || bestGain >= 1.45) {
           // Run clean harmonic/diffusion inpainting on the exact star mask
           data.set(origCopy);
           applySmartPatch(data, alphaMap, size);
