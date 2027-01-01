@@ -153,11 +153,12 @@
     height: 0,
     viewMode: 'split', // split | after | before | zoom
     splitPos: 0.5,
-    method: 'reverse', // reverse | inpaint
+    method: 'auto', // auto | reverse | inpaint
     logoSize: 48,
     marginRight: 32,
     marginBottom: 32,
     alphaGain: 1.0,
+    autoGain: true,
     autoDetectedLabel: 'Auto',
     smooth: false,
     dragging: false,
@@ -320,7 +321,7 @@
     const bCtx = beforeCanvas.getContext('2d', { willReadFrequently: true });
     const fullImg = bCtx.getImageData(0, 0, w, h);
 
-    // 1. Standard Gemini configs (both >1024 OR either >1024 checked cleanly via NCC)
+    // 1. Official & common Gemini watermark configs checked via NCC
     const primaryDefault = (w > 1024 && h > 1024)
       ? { logoSize: 96, marginRight: 64, marginBottom: 64 }
       : { logoSize: 48, marginRight: 32, marginBottom: 32 };
@@ -328,11 +329,18 @@
     const candidates = [
       { logoSize: 96, marginRight: 64, marginBottom: 64 },
       { logoSize: 48, marginRight: 32, marginBottom: 32 },
-      // Alternate common Gemini/Imagen margins
+      { logoSize: 48, marginRight: 96, marginBottom: 96 },
+      { logoSize: 96, marginRight: 192, marginBottom: 192 },
+      { logoSize: 36, marginRight: 96, marginBottom: 96 },
       { logoSize: 96, marginRight: 32, marginBottom: 32 },
+      { logoSize: 96, marginRight: 48, marginBottom: 48 },
       { logoSize: 48, marginRight: 24, marginBottom: 24 },
+      { logoSize: 48, marginRight: 89, marginBottom: 89 },
+      { logoSize: 46, marginRight: 32, marginBottom: 32 },
       { logoSize: 64, marginRight: 42, marginBottom: 42 },
       { logoSize: 72, marginRight: 48, marginBottom: 48 },
+      { logoSize: 80, marginRight: 48, marginBottom: 48 },
+      { logoSize: 88, marginRight: 52, marginBottom: 52 },
     ];
 
     let best = primaryDefault;
@@ -351,8 +359,33 @@
       }
     }
 
-    // 2. If image was resized/compressed and correlation is modest, refine locally around best
-    if (bestScore >= 0.14 && bestScore < 0.72) {
+    // 2. If standard anchors didn't lock strongly, scan the bottom-right quadrant across scales
+    if (bestScore < 0.62) {
+      const searchW = Math.min(w, Math.max(200, Math.round(w * 0.28)));
+      const searchH = Math.min(h, Math.max(200, Math.round(h * 0.28)));
+      const scales = [48, 60, 72, 84, 96, 112].filter((s) => s < Math.min(searchW, searchH));
+
+      for (const s of scales) {
+        const map = getAlphaMapForSize(s);
+        if (!map) continue;
+        const maxMR = Math.max(0, searchW - s);
+        const maxMB = Math.max(0, searchH - s);
+        for (let mr = 8; mr <= maxMR; mr += 8) {
+          for (let mb = 8; mb <= maxMB; mb += 8) {
+            const x0 = w - mr - s;
+            const y0 = h - mb - s;
+            const score = computeNCC(fullImg, map, x0, y0, s);
+            if (score > bestScore) {
+              bestScore = score;
+              best = { logoSize: s, marginRight: mr, marginBottom: mb };
+            }
+          }
+        }
+      }
+    }
+
+    // 3. Fine 1px/2px local refinement around the winning anchor
+    if (bestScore >= 0.18) {
       const baseMap = getAlphaMapForSize(best.logoSize);
       if (baseMap) {
         let localBest = { ...best };
@@ -361,7 +394,7 @@
           for (let db = -8; db <= 8; db += 2) {
             const mr = best.marginRight + dr;
             const mb = best.marginBottom + db;
-            if (mr < 0 || mb < 0) continue;
+            if (mr < 0 || mb < 0 || mr + best.logoSize > w || mb + best.logoSize > h) continue;
             const x0 = w - mr - best.logoSize;
             const y0 = h - mb - best.logoSize;
             const s = computeNCC(fullImg, baseMap, x0, y0, best.logoSize);
@@ -376,8 +409,8 @@
       }
     }
 
-    // Fallback to Gemini's standard rule if image corner is extremely flat/noisy
-    if (bestScore < 0.12) {
+    // Fallback to Gemini's standard rule if corner has no star signal
+    if (bestScore < 0.18) {
       best = primaryDefault;
     }
 
@@ -385,16 +418,36 @@
     state.marginRight = Math.min(best.marginRight, Math.max(0, w - state.logoSize));
     state.marginBottom = Math.min(best.marginBottom, Math.max(0, h - state.logoSize));
     state.alphaGain = 1.0;
-    state.autoDetectedLabel = bestScore >= 0.25 ? 'Exact' : 'Auto';
+    state.autoGain = true;
+    state.autoDetectedLabel = bestScore >= 0.45 ? 'Locked' : 'Auto';
 
     syncControls();
+  }
+
+  function computeStarResidual(data, alphaMap, size) {
+    let inSum = 0, inN = 0;
+    let outSum = 0, outN = 0;
+    for (let i = 0; i < size * size; i++) {
+      const a = alphaMap[i];
+      const p = i * 4;
+      const lum = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+      if (a > 0.12) {
+        inSum += lum;
+        inN++;
+      } else if (a < 0.01) {
+        outSum += lum;
+        outN++;
+      }
+    }
+    if (inN < 4 || outN < 4) return 0;
+    return (inSum / inN) - (outSum / outN);
   }
 
   function syncControls() {
     const maxDim = Math.max(40, Math.min(220, Math.floor(Math.min(state.width, state.height) * 0.5)));
     rangeSize.max = String(maxDim);
-    rangeRight.max = String(Math.min(180, Math.max(20, state.width - state.logoSize)));
-    rangeBottom.max = String(Math.min(180, Math.max(20, state.height - state.logoSize)));
+    rangeRight.max = String(Math.min(220, Math.max(20, state.width - state.logoSize)));
+    rangeBottom.max = String(Math.min(220, Math.max(20, state.height - state.logoSize)));
 
     rangeSize.value = String(state.logoSize);
     rangeRight.value = String(state.marginRight);
@@ -404,7 +457,7 @@
     valSize.textContent = `${state.logoSize}px`;
     valRight.textContent = `${state.marginRight}px`;
     valBottom.textContent = `${state.marginBottom}px`;
-    valStrength.textContent = `${state.alphaGain.toFixed(2)}×`;
+    valStrength.textContent = state.autoGain ? 'Auto' : `${state.alphaGain.toFixed(2)}×`;
   }
 
   // ---- Watermark Removal Engine ----
@@ -424,13 +477,45 @@
 
     const region = aCtx.getImageData(x0, y0, size, size);
     const data = region.data;
+    const origCopy = new Uint8ClampedArray(data);
     const alphaMap = getAlphaMapForSize(size);
 
+    let modeLabel = 'Exact Reverse';
+
     if (alphaMap) {
-      if (state.method === 'reverse') {
+      if (state.method === 'auto') {
+        // 1. Auto-pick best alphaGain minimizing star-vs-ring residual
+        let bestGain = 1.0;
+        let bestAbsRes = Infinity;
+        for (const g of [0.85, 0.95, 1.0, 1.1, 1.25, 1.45, 1.7, 1.95]) {
+          const test = new Uint8ClampedArray(origCopy);
+          applyReverseAlphaBlend(test, alphaMap, size, g, false);
+          const res = Math.abs(computeStarResidual(test, alphaMap, size));
+          if (res < bestAbsRes) {
+            bestAbsRes = res;
+            bestGain = g;
+          }
+        }
+
+        // Apply best reverse blend
+        applyReverseAlphaBlend(data, alphaMap, size, bestGain, state.smooth);
+
+        // 2. Check if a ghost star still remains (e.g., high-opacity white star / heavy JPEG)
+        const postRes = Math.abs(computeStarResidual(data, alphaMap, size));
+        if (postRes > 10 || bestGain >= 1.6) {
+          // Run clean harmonic/diffusion inpainting on the exact star mask
+          data.set(origCopy);
+          applySmartPatch(data, alphaMap, size);
+          modeLabel = 'Auto Patch';
+        } else {
+          modeLabel = `Auto (${bestGain.toFixed(2)}×)`;
+        }
+      } else if (state.method === 'reverse') {
         applyReverseAlphaBlend(data, alphaMap, size, state.alphaGain, state.smooth);
+        modeLabel = 'Reverse';
       } else {
         applySmartPatch(data, alphaMap, size);
+        modeLabel = 'Smart Patch';
       }
       aCtx.putImageData(region, x0, y0);
     }
@@ -439,7 +524,7 @@
 
     const elapsed = Math.max(1, Math.round(performance.now() - t0));
     metaDims.textContent = `${w} × ${h}`;
-    metaLogo.textContent = `${size}px · ${state.method === 'reverse' ? 'Exact Reverse' : 'Smart Patch'}`;
+    metaLogo.textContent = `${size}px · ${modeLabel}`;
     metaTime.textContent = `${elapsed} ms`;
 
     processingPill.classList.add('hidden');
@@ -487,8 +572,9 @@
     }
   }
 
-  // Iterative neighbor diffusion inside the exact sparkle alpha mask
+  // Iterative neighbor diffusion inside the exact (slightly dilated) sparkle alpha mask
   function applySmartPatch(data, alphaMap, size) {
+    const baseFill = new Uint8Array(size * size);
     const fill = new Uint8Array(size * size);
     const work = new Float32Array(size * size * 3);
 
@@ -497,15 +583,56 @@
       work[i * 3] = data[p];
       work[i * 3 + 1] = data[p + 1];
       work[i * 3 + 2] = data[p + 2];
-      if (alphaMap[i] > 0.03) {
-        fill[i] = 1;
+      if (alphaMap[i] > 0.02) {
+        baseFill[i] = 1;
+      }
+    }
+
+    // Dilate mask by 2px so faint white anti-aliasing halo is completely eliminated
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        let hit = 0;
+        for (let dy = -2; dy <= 2 && !hit; dy++) {
+          const ny = y + dy;
+          if (ny < 0 || ny >= size) continue;
+          for (let dx = -2; dx <= 2; dx++) {
+            const nx = x + dx;
+            if (nx < 0 || nx >= size) continue;
+            if (baseFill[ny * size + nx]) {
+              hit = 1;
+              break;
+            }
+          }
+        }
+        fill[y * size + x] = hit;
+      }
+    }
+
+    // Seed fill pixels with mean of the outer ring so diffusion converges fast & cleanly
+    let mr = 0, mg = 0, mb = 0, mn = 0;
+    for (let i = 0; i < size * size; i++) {
+      if (!fill[i]) {
+        mr += work[i * 3];
+        mg += work[i * 3 + 1];
+        mb += work[i * 3 + 2];
+        mn++;
+      }
+    }
+    if (mn > 0) {
+      mr /= mn; mg /= mn; mb /= mn;
+      for (let i = 0; i < size * size; i++) {
+        if (fill[i]) {
+          work[i * 3] = mr;
+          work[i * 3 + 1] = mg;
+          work[i * 3 + 2] = mb;
+        }
       }
     }
 
     const dirs = [-1, 1, -size, size, -size - 1, -size + 1, size - 1, size + 1];
     const nextWork = new Float32Array(work);
 
-    for (let iter = 0; iter < 50; iter++) {
+    for (let iter = 0; iter < 80; iter++) {
       for (let y = 1; y < size - 1; y++) {
         for (let x = 1; x < size - 1; x++) {
           const i = y * size + x;
@@ -514,7 +641,7 @@
           let sr = 0, sg = 0, sb = 0, wSum = 0;
           for (let d = 0; d < dirs.length; d++) {
             const ni = i + dirs[d];
-            const weight = fill[ni] ? 0.35 : 1.0;
+            const weight = fill[ni] ? 0.5 : 1.0;
             sr += work[ni * 3] * weight;
             sg += work[ni * 3 + 1] * weight;
             sb += work[ni * 3 + 2] * weight;
@@ -533,10 +660,9 @@
     for (let i = 0; i < size * size; i++) {
       if (!fill[i]) continue;
       const p = i * 4;
-      const blend = Math.min(1, alphaMap[i] * 5.0);
-      data[p] = Math.round(data[p] * (1 - blend) + work[i * 3] * blend);
-      data[p + 1] = Math.round(data[p + 1] * (1 - blend) + work[i * 3 + 1] * blend);
-      data[p + 2] = Math.round(data[p + 2] * (1 - blend) + work[i * 3 + 2] * blend);
+      data[p] = Math.round(work[i * 3]);
+      data[p + 1] = Math.round(work[i * 3 + 1]);
+      data[p + 2] = Math.round(work[i * 3 + 2]);
     }
   }
 
@@ -757,13 +883,24 @@
         document.querySelectorAll('.pill-btn').forEach((b) => b.classList.remove('active'));
         btn.classList.add('active');
         state.method = btn.dataset.method;
-        rangeStrength.disabled = state.method !== 'reverse';
+        rangeStrength.disabled = state.method === 'inpaint';
+        if (state.method === 'auto') {
+          state.autoGain = true;
+          valStrength.textContent = 'Auto';
+        }
         scheduleProcess();
       });
     });
 
     rangeStrength.addEventListener('input', () => {
       state.alphaGain = parseFloat(rangeStrength.value);
+      state.autoGain = false;
+      if (state.method === 'auto') {
+        state.method = 'reverse';
+        document.querySelectorAll('.pill-btn').forEach((b) => {
+          b.classList.toggle('active', b.dataset.method === 'reverse');
+        });
+      }
       valStrength.textContent = `${state.alphaGain.toFixed(2)}×`;
       scheduleProcess();
     });
